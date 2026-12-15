@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>graph canvas</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xyflow/react@12/dist/style.css" />
+  <style>
+    body { margin: 0; font-family: system-ui, sans-serif; }
+    #root { height: 100vh; }
+    .toolbar {
+      position: fixed; top: 12px; left: 12px; z-index: 10;
+      display: flex; gap: 8px; align-items: center;
+    }
+    .toolbar button {
+      padding: 6px 12px; border: 1px solid #ccc; border-radius: 6px;
+      background: white; cursor: pointer; font-size: 13px;
+    }
+    .toolbar button:hover { background: #f0f0f0; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; }
+    .dot.on  { background: #22c55e; }
+    .dot.off { background: #ef4444; }
+    .hint { color: #888; font-size: 12px; margin-left: 6px; }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "react": "https://esm.sh/react@18.3.1",
+      "react-dom/client": "https://esm.sh/react-dom@18.3.1/client",
+      "htm": "https://esm.sh/htm@3.1.1",
+      "@xyflow/react": "https://esm.sh/@xyflow/react@12.3.6?deps=react@18.3.1,react-dom@18.3.1"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module">
+    import React, { useState, useEffect, useRef, useCallback } from "react";
+    import { createRoot } from "react-dom/client";
+    import htm from "htm";
+    import {
+      ReactFlow, Background, Controls,
+      applyNodeChanges, applyEdgeChanges, addEdge,
+    } from "@xyflow/react";
+
+    // htm gives us JSX-like syntax with zero build step
+    const html = htm.bind(React.createElement);
+
+    // ---- schema mapping: our JSON <-> React Flow's shapes ----
+    const toFlow = (n) => ({ id: n.id, position: n.position, data: { label: n.label } });
+    const fromFlow = (n) => ({ id: n.id, label: n.data.label, position: n.position });
+
+    function App() {
+      const [nodes, setNodes] = useState([]);
+      const [edges, setEdges] = useState([]);
+      const [connected, setConnected] = useState(false);
+      const wsRef = useRef(null);
+      const loadedRef = useRef(false); // don't save before the server sent us state
+
+      // ---- WebSocket: connect, receive, reconnect ----
+      useEffect(() => {
+        let closed = false;
+        let retry;
+
+        function connect() {
+          const ws = new WebSocket(`ws://${location.host}/ws-path-is-auto`);
+          // ws attaches to the http server: any path works, the upgrade is handled for us
+          wsRef.current = ws;
+
+          ws.onopen = () => setConnected(true);
+          ws.onclose = () => {
+            setConnected(false);
+            if (!closed) retry = setTimeout(connect, 1000); // Moment 5: auto-reconnect
+          };
+          ws.onmessage = (event) => {
+            const msg = JSON.parse(event.data);
+            if (msg.type !== "init" && msg.type !== "sync") return;
+            const { nodes: n, edges: e } = msg.state;
+            setNodes((n ?? []).map(toFlow));
+            setEdges((e ?? []).map((x) => ({ id: x.id, source: x.source, target: x.target })));
+            loadedRef.current = true;
+          };
+        }
+        connect();
+        return () => { closed = true; clearTimeout(retry); wsRef.current?.close(); };
+      }, []);
+
+      // ---- local edits -> debounced save over the WS ----
+      useEffect(() => {
+        if (!loadedRef.current) return; // guard: nothing to save before first load
+        const t = setTimeout(() => {
+          const state = {
+            version: 1,
+            nodes: nodes.map(fromFlow),
+            edges: edges.map((e) => ({ id: e.id, source: e.source, target: e.target })),
+          };
+          if (wsRef.current?.readyState === WebSocket.OPEN) {
+            wsRef.current.send(JSON.stringify({ type: "sync", state }));
+          }
+        }, 500);
+        return () => clearTimeout(t);
+      }, [nodes, edges]);
+
+      // ---- React Flow callbacks: report changes into our state ----
+      const onNodesChange = useCallback(
+        (changes) => setNodes((nds) => applyNodeChanges(changes, nds)), []);
+      const onEdgesChange = useCallback(
+        (changes) => setEdges((eds) => applyEdgeChanges(changes, eds)), []);
+      const onConnect = useCallback(
+        (connection) => setEdges((eds) => addEdge({ ...connection, id: crypto.randomUUID() }, eds)), []);
+
+      // ---- drawing affordances ----
+      const addNode = () => {
+        const id = crypto.randomUUID();
+        setNodes((nds) => [...nds, {
+          id,
+          position: { x: 80 + Math.random() * 300, y: 80 + Math.random() * 200 },
+          data: { label: "new node" },
+        }]);
+      };
+      const renameNode = useCallback((_, node) => {
+        const label = window.prompt("Rename node", node.data.label);
+        if (label) setNodes((nds) => nds.map((n) => (n.id === node.id ? { ...n, data: { ...n.data, label } } : n)));
+      }, []);
+
+      return html`
+        <${React.Fragment}>
+          <div class="toolbar">
+            <button onClick=${addNode}>+ node</button>
+            <div class="dot ${connected ? "on" : "off"}" title=${connected ? "synced" : "reconnecting"}></div>
+            <span class="hint">${nodes.length} nodes · ${edges.length} edges · double-click to rename · drag handles to connect</span>
+          </div>
+          <${ReactFlow}
+            nodes=${nodes}
+            edges=${edges}
+            onNodesChange=${onNodesChange}
+            onEdgesChange=${onEdgesChange}
+            onConnect=${onConnect}
+            onNodeDoubleClick=${renameNode}
+            fitView
+          >
+            <${Background} />
+            <${Controls} />
+          <//>
+        <//>
+      `;
+    }
+
+    createRoot(document.getElementById("root")).render(html`<${App} />`);
+  </script>
+</body>
+</html>

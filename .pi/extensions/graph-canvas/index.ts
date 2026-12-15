@@ -3,24 +3,38 @@
 
 import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import express from "express";
+import { WebSocket, WebSocketServer } from "ws";
+import { exec } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import net from "node:net";
 
-const PORT_PREFERENCE = 3100; // the port we try first; then we probe for a free one if its taken
+const PORT_PREFERENCE = 3100;
 const GRAPH_FILE = path.join(process.cwd(), ".pi", "graph.json");
 const EMPTY_GRAPH = JSON.stringify({ version: 1, nodes: [], edges: [] }, null, 2);
 
 export default function (pi: ExtensionAPI) {
   let port = PORT_PREFERENCE;
-  let httpServer: net.Server | null = null;
+  let wss: WebSocketServer | null = null;
+  let lastSyncedFile = "";
 
   pi.on("session_start", async (_event, ctx) => {
     port = await findFreePort(PORT_PREFERENCE);
-    httpServer = startServer(port);
+    const httpServer = startServer(port);
+    setupSync(httpServer);
     ctx.ui.setStatus("graph", `canvas :${port}`);
   });
+
+  pi.registerCommand("graph", {
+    description: "Open the graph canvas in your browser",
+    handler: async (_args, ctx) => {
+      exec(`start "" http://localhost:${port}`);
+      ctx.ui.notify(`Graph canvas: http://localhost:${port}`, "info");
+    },
+  });
+
+  // ---------- HTTP (Express) ----------
 
   function startServer(port: number): net.Server {
     const app = buildApp();
@@ -30,31 +44,78 @@ export default function (pi: ExtensionAPI) {
   function buildApp() {
     const app = express();
 
-    // Middleware: parse JSON request bodies, reject malformed ones
     app.use(express.json());
 
-    // The current graph state, verbatim from disk
     app.get("/state", async (_req, res) => {
-      res.type("application.json").send(await readGraph());
+      res.type("application/json").send(await readGraph());
     });
 
-    // Save a new graph state. Body arrives already-parsed via express.json()
     app.post("/state", async (req, res) => {
       await writeGraph(req.body);
       res.status(204).end();
     });
 
-    // The React Flow page itself
     app.get("/", async (_req, res) => {
       res.sendFile(path.join(import.meta.dirname, "graph.html"));
     });
 
-    // Express error handler: anything thrown above lands here as a 400
     app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
       res.status(400).json({ error: String(err) });
     });
 
     return app;
+  }
+
+  // ---------- WebSocket + file watching ----------
+
+  function setupSync(httpServer: net.Server) {
+    wss = new WebSocketServer({ server: httpServer });
+
+    wss.on("connection", (socket) => {
+      // Hand the newcomer the current state immediately
+      const content = readGraphSync();
+      socket.send(JSON.stringify({ type: "init", state: JSON.parse(content) }));
+
+      socket.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type !== "sync" || typeof msg.state !== "object") return;
+        void writeGraph(msg.state).then(() => {
+          lastSyncedFile = readGraphSync();
+          broadcast(JSON.stringify({ type: "sync", state: msg.state }), socket);
+        });
+      });
+    });
+
+    // External edits (pi, you in an editor) — watch the folder, not just the file
+    fsp.mkdir(path.dirname(GRAPH_FILE), { recursive: true }).then(() => {
+      let debounce: NodeJS.Timeout | undefined;
+      fs.watch(path.dirname(GRAPH_FILE), (_event, filename) => {
+        if (filename !== "graph.json") return;
+        clearTimeout(debounce);
+        debounce = setTimeout(() => {
+          const content = readGraphSync();
+          if (content === lastSyncedFile) return;
+          lastSyncedFile = content;
+          broadcast(JSON.stringify({ type: "sync", state: JSON.parse(content) }));
+        }, 100);
+      });
+    });
+  }
+
+  function broadcast(data: string, exclude?: WebSocket) {
+    for (const client of wss?.clients ?? []) {
+      if (client !== exclude && client.readyState === WebSocket.OPEN) client.send(data);
+    }
+  }
+
+  // ---------- file helpers ----------
+
+  function readGraphSync(): string {
+    try {
+      return fs.readFileSync(GRAPH_FILE, "utf-8");
+    } catch {
+      return EMPTY_GRAPH;
+    }
   }
 }
 
